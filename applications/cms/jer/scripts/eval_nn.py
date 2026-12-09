@@ -160,11 +160,12 @@ def mixture_summ(Xr, wr, nmax=1500):
     if len(Xr) > nmax:
         k = rng.choice(len(Xr), nmax, replace=False, p=np.abs(wr) / np.abs(wr).sum()); Xr, wr = Xr[k], np.ones(nmax)
     mu, sig, c = P.params(Xr.astype(np.float32))
-    Fz = P._cdf_z(c)
+    T = P.tails(Xr.astype(np.float32))                     # tail components, or None
+    Fz, zg = P._cdf_z(c, mu, sig, T), P.zgrid(T)
     yg = np.linspace(np.min(mu - 8 * sig), np.max(mu + 8 * sig), 3000)
     F = np.zeros_like(yg)
     for i in range(len(mu)):
-        F += np.abs(wr[i]) * np.interp((yg - mu[i]) / sig[i], P.ZGRID, Fz[i], left=0, right=1)
+        F += np.abs(wr[i]) * np.interp((yg - mu[i]) / sig[i], zg, Fz[i], left=0, right=1)
     F /= np.abs(wr).sum()
     q = np.interp([0.16, 0.5, 0.84], F, yg)
     return q[1], 0.5 * (q[2] - q[0]) / q[1]
@@ -243,11 +244,13 @@ if a.diffusion:
     for i in range(nc):
         sel &= np.abs(X[:, i] - x0[i]) < (win.get(i, 0.1 * X[:, i].std()))
     mu0, s0, c0 = P.params(x0[None, :].astype(np.float32))
+    T0 = P.tails(x0[None, :].astype(np.float32))
+    T0 = None if T0 is None else tuple(v[0] for v in T0)
     mus, sgs, _ = P.params(X[sel].astype(np.float32))
     yg = np.linspace(mu0[0] - 7 * s0[0], mu0[0] + 7 * s0[0], 600)
     fig, axs = plt.subplots(1, len(a.times), figsize=(3.2 * len(a.times), 3.4), sharey=False)
     for ax, t in zip(np.atleast_1d(axs), a.times):
-        ax.plot(yg, noised_pdf(yg, mu0[0], s0[0], c0[0], t), "C3-", lw=1.3, label="closed form $p_t$")
+        ax.plot(yg, noised_pdf(yg, mu0[0], s0[0], c0[0], t, tails=T0), "C3-", lw=1.3, label="closed form $p_t$")
         if sel.sum() > 30:
             yt = forward_sample(y[sel], mus, sgs, t, rng)
             ax.hist(yt, 50, range=(yg[0], yg[-1]), weights=np.abs(w[sel]), density=True, histtype="step",

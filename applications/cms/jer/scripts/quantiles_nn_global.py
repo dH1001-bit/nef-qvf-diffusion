@@ -76,7 +76,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 from jernn import data as jd                                          # noqa: E402
-from jernn.diffusion import cdf_from_a, density_coefficients, pdf_from_a                    # noqa: E402
+from jernn.diffusion import _ndtr, cdf_from_a, density_coefficients, pdf_from_a             # noqa: E402
 from jernn.features import Cut, Feature                               # noqa: E402
 from jernn.model import Predictor                                     # noqa: E402
 from response_models import BornModel                                 # noqa: E402
@@ -217,20 +217,43 @@ for k in list(range(len(ETA) - 1)) + [-1]:
 del LP
 
 # ------------------------------------------------------------------ mixtures (closed-form CDF)
-def model_rows(mu, sig, c, s):
-    """A mixture's rows with their density coefficients computed once: (mu, sigma, a, s)."""
-    return mu, sig, density_coefficients(c)[:, None, :], s
+def model_rows(mu, sig, c, s, T=None):
+    """A mixture's rows with their density coefficients computed once: (mu, sigma, a, s, T); T the
+    network's tail components (w_0, w, m, s) per row (Predictor.tails), None for a pure Born."""
+    return mu, sig, density_coefficients(c)[:, None, :], s, T
+
+
+def row_cdf(r, M, rows=slice(None)):
+    """F_i(r) per row (rows, m): the Born part plus the tail Gaussians."""
+    mu, sig, A, _, T = M
+    F = cdf_from_a((r[None, :] - mu[rows, None]) / sig[rows, None], A[rows])
+    if T is None:
+        return F
+    w0, w, m, sd = (t[rows] for t in T)
+    u = (r[None, :, None] - m[:, None, :]) / sd[:, None, :]
+    return w0[:, None] * F + np.sum(w[:, None, :] * _ndtr(u), -1)
+
+
+def row_pdf(r, M, rows=slice(None)):
+    """p_i(r) per row (rows, m)."""
+    mu, sig, A, _, T = M
+    p = pdf_from_a((r[None, :] - mu[rows, None]) / sig[rows, None], A[rows]) / sig[rows, None]
+    if T is None:
+        return p
+    w0, w, m, sd = (t[rows] for t in T)
+    u = (r[None, :, None] - m[:, None, :]) / sd[:, None, :]
+    return w0[:, None] * p + np.sum(w[:, None, :] * np.exp(-0.5 * u * u) / (np.sqrt(2 * np.pi) * sd[:, None, :]), -1)
 
 
 def mix_cdf(r, M):
-    """F(r) = sum_i s_i F_i(r) / sum_i s_i for model rows M = (mu, sigma, a, s), r (m,)."""
-    mu, sig, A, s = M
-    return s @ cdf_from_a((r[None, :] - mu[:, None]) / sig[:, None], A) / s.sum()
+    """F(r) = sum_i s_i F_i(r) / sum_i s_i for model rows M = (mu, sigma, a, s, T), r (m,)."""
+    s = M[3]
+    return s @ row_cdf(r, M) / s.sum()
 
 
 def mix_pdf(r, M):
-    mu, sig, A, s = M
-    return s @ (pdf_from_a((r[None, :] - mu[:, None]) / sig[:, None], A) / sig[:, None]) / s.sum()
+    s = M[3]
+    return s @ row_pdf(r, M) / s.sum()
 
 
 def mix_quantiles(M, bisect=14, newton=3):
@@ -316,9 +339,8 @@ def wiggles(M, k, j):
     every bump of the cell's binned mixture to the data histogram HW of the cell (k, j): list of
     [r of the largest excess, excess there (model / monotonic - 1), V, A (local level free),
     V, A (level fixed), 1/error of A at A = 1, error of A at the fit] (see the docstring)."""
-    mu, sig, A_, s_ = M
-    nr = min(a.wiggle_rows, len(mu))
-    p = pdf_from_a((RW[None, :] - mu[:nr, None]) / sig[:nr, None], A_[:nr]) / sig[:nr, None]
+    nr = min(a.wiggle_rows, len(M[0]))
+    p = row_pdf(RW, M, slice(0, nr))
     nmax = count_maxima(p)
     W, sw, sw2 = HW["W"][k, j], HW["sw"][k, j], HW["sw2"][k, j]
     wbar = HW["W2"][k, j] / W
@@ -376,7 +398,7 @@ for k in range(len(ETA) - 1):
         models = {}
         for lab, Pn in NETS.items():
             mu, sig, c = Pn.params(Xn[sub])
-            models[lab] = model_rows(mu, sig, c, s)
+            models[lab] = model_rows(mu, sig, c, s, Pn.tails(Xn[sub]))
         for g in GL:
             ig = np.searchsorted(g["edges"], aeta[sub], side="right") - 1
             if np.any((ig < 0) | (ig >= len(g["models"]))):

@@ -47,6 +47,13 @@ lambda is per |eta| bin, so the same strength is about lambda_global x (number o
 The penalty is monitored on fixed validation conditions in every run (also lambda = 0):
 "mono(val)" in the log, history.json, summary.txt.
 
+Tail components.  --tails N adds N wide Gaussians to the Born density (jernn/model.py):
+p = w_0 p_Born + sum_j w_j N(y; m_j, s_j), widths s_j >= --tail-min sigma.  They carry the heavy
+tails, which the Born part otherwise builds from zeros of h near the real axis (the bumps); the
+density stays exact under the diffusion noising.  Cell fits (fit_tail_mixture_cells.py): one
+component, w ~ 0.2-0.4 %, at the peak and ~3 sigma wide, removes the bumps; a second adds little.
+The weights, offsets and widths at the validation conditions are in summary.txt.
+
 Outputs in --outdir: best.pt (lowest validation loss), last.pt, history.json, loss.png,
 summary.txt.  Load with jernn.model.Predictor.load(path).
 """
@@ -80,6 +87,9 @@ g = ap.add_argument_group("model")
 g.add_argument("--J", type=int, default=8, help="highest Hermite degree of the amplitude")
 g.add_argument("--width", type=int, default=128)
 g.add_argument("--depth", type=int, default=4)
+g.add_argument("--tails", type=int, default=0,
+               help="number of wide Gaussian tail components added to the Born density (0: pure Born)")
+g.add_argument("--tail-min", type=float, default=2.0, help="minimum width of a tail component, in units of sigma")
 g.add_argument("--norm-penalty", type=float, default=1e-3, help="holds ||c|| near 1 (gauge)")
 g.add_argument("--ref-penalty", type=float, default=0.0, help="lambda * (|c_1|^2 + |c_2|^2)/||c||^2 (optional gauge)")
 g.add_argument("--mono-penalty", type=float, default=0.0,
@@ -143,7 +153,8 @@ X = D["X"]
 x_mean, x_std = X[tr].mean(0), X[tr].std(0) + 1e-6
 model = BornNet(len(conds), J=a.J, width=a.width, depth=a.depth, x_mean=x_mean, x_std=x_std,
                 y_loc=float(q50), y_scale=float(max(0.5 * (q84 - q16), 1e-3)),
-                y_range=tuple(a.y_range) if len(a.y_range) == 2 else None).to(dev)
+                y_range=tuple(a.y_range) if len(a.y_range) == 2 else None, n_tail=a.tails,
+                tail_min=a.tail_min).to(dev)
 print("parameters: %d" % sum(p.numel() for p in model.parameters()), flush=True)
 
 # tensors: on the device if they fit (a few GB), else on the CPU and moved per batch
@@ -289,12 +300,28 @@ for ep in range(a.epochs):
 save(os.path.join(a.outdir, "last.pt"), model, dict(info, epoch=hist["epoch"][-1], val_nll=hist["val_nll"][-1]))
 
 neff_va = jd.n_eff(D["w"][va])
+
+
+@torch.no_grad()
+def tail_summary(path):
+    """mean and 5-95 % range of the tail weights, offsets (m - mu)/sigma and widths s/sigma at the
+    validation conditions, for the checkpoint at path."""
+    ck = torch.load(path, map_location=dev, weights_only=False)
+    m_ = BornNet(**ck["config"]).to(dev)
+    m_.load_state_dict(ck["state"])
+    mu, sig, _, _, (lw, mt, st) = m_.eval()(MV[0])
+    r = lambda v: "%.3g [%.3g, %.3g]" % (float(v.mean()), *np.quantile(v.cpu().numpy(), [0.05, 0.95]))
+    return ["  component %d: weight %s, offset %s sigma, width %s sigma"
+            % (j + 1, r(torch.exp(lw[:, j + 1])), r((mt[:, j] - mu) / sig), r(st[:, j] / sig)) for j in range(a.tails)]
+
+
 L = ["# train_nn.py %s" % " ".join(sys.argv[1:]),
      "target %s | conditions %s | cuts %s | weights %s" % (target.spec, ", ".join(f.spec for f in conds),
                                                           ", ".join(c.spec for c in cuts), meta["weight"]),
      "rows %d (train %d, validation %d), n_eff %.0f (validation %.0f)" % (meta["n_rows"], len(tr), len(va),
                                                                         meta["n_eff"], neff_va),
-     "parameters %d, J %d, width %d, depth %d" % (sum(p.numel() for p in model.parameters()), a.J, a.width, a.depth),
+     "parameters %d, J %d, width %d, depth %d, tail components %d (min width %g sigma)"
+     % (sum(p.numel() for p in model.parameters()), a.J, a.width, a.depth, a.tails, a.tail_min),
      "validation nll per unit weight: start %.6f, best %.6f (epoch %d); n_eff(val) * gain = %.1f"
      % (v0, best, (hist["epoch"][int(np.nanargmin(hist["val_nll"]))] if np.isfinite(best) else 0), neff_va * (v0 - best)),
      "monotonicity penalty: lambda %g; value on the validation conditions at the best epoch %.4g (last %.4g)"
@@ -303,6 +330,9 @@ L = ["# train_nn.py %s" % " ".join(sys.argv[1:]),
      "training time %.0f s; %d epochs of %d steps, %d batches skipped (non-finite)%s"
      % (time.time() - t_train, len(hist["epoch"]), steps, sum(hist["skipped"]),
         "; STOPPED: " + stop_reason if stop_reason else "")]
+if a.tails and os.path.exists(os.path.join(a.outdir, "best.pt")):
+    L += ["tail components at the validation conditions (best.pt), mean [5 %, 95 %]:"] + \
+        tail_summary(os.path.join(a.outdir, "best.pt"))
 print("\n".join(L))
 with open(os.path.join(a.outdir, "summary.txt"), "w") as fh:
     fh.write("\n".join(L) + "\n")

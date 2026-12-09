@@ -189,7 +189,7 @@ def test_network_density_normalised_and_censoring():
     yg = torch.linspace(0.0, 2.0, 20001)
     for i in range(2):
         xi = X[i:i + 1].repeat(len(yg), 1)
-        mu, sig, cre, cim = m(xi)
+        mu, sig, cre, cim, _ = m(xi)
         lnorm = torch.log((cre ** 2 + cim ** 2).sum(-1))
         z = (yg - mu) / sig
         lp = m._log_shape(z, cre, cim, lnorm) - torch.log(sig)
@@ -253,7 +253,7 @@ def test_mono_penalty_network():
     assert m.head.weight.grad.abs().sum() > 0
     # numpy reference
     with torch.no_grad():
-        mu, sig, cre, cim = (t.numpy() for t in m(X))
+        mu, sig, cre, cim = (t.numpy() for t in m(X)[:4])
     c = cre + 1j * cim
     t = np.linspace(0, 1, npts + 1)
     ref = 0.0
@@ -281,3 +281,154 @@ def test_tail_reference_cells():
     assert p[n // 2:].sum() == 0 and np.isclose(p.sum(), 1)
     per_cell = np.bincount(cell[ref], p[ref])
     assert np.allclose(per_cell[per_cell > 0], 1.0 / np.sum(per_cell > 0))
+
+
+# ------------------------------------------------------------------ tail components (Born + wide Gaussians)
+TAILS = (0.993, np.array([0.004, 0.003]), np.array([0.98, 0.85]), np.array([0.3, 0.15]))   # w_0, w, m, s
+
+
+@pytest.mark.parametrize("t", [0.0, 0.3, 2.0])
+def test_tail_mixture_density_cdf_score(t):
+    from jernn.diffusion import noised_cdf, noised_logpdf
+    y = np.linspace(-3.0, 5.0, 160001)
+    p = noised_pdf(y, 1.0, 0.1, C, t, tails=TAILS)
+    assert p.min() > 0 and np.isclose(np.trapezoid(p, y), 1.0, atol=1e-6)
+    F = noised_cdf(y, 1.0, 0.1, C, t, tails=TAILS)
+    Fn = np.concatenate([[0], np.cumsum(0.5 * (p[1:] + p[:-1]) * np.diff(y))])
+    assert np.allclose(F, Fn, atol=1e-6)
+    assert np.allclose(noised_logpdf(y, 1.0, 0.1, C, t, tails=TAILS), np.log(p))
+    ys = np.linspace(0.3, 1.8, 41)
+    h = 1e-6
+    num = (np.log(noised_pdf(ys + h, 1, 0.1, C, t, tails=TAILS)) -
+           np.log(noised_pdf(ys - h, 1, 0.1, C, t, tails=TAILS))) / (2 * h)
+    assert np.allclose(noised_score(ys, 1, 0.1, C, t, tails=TAILS), num, rtol=1e-5, atol=1e-3)
+
+
+def test_tail_mixture_matches_forward_samples():
+    """The tail Gaussians follow the OU noising exactly: samples of the mixture, noised forward."""
+    rng = np.random.default_rng(5)
+    mu, sig, t, n = 1.0, 0.1, 0.5, 400000
+    yg = np.linspace(-1.0, 3.0, 40001)
+    F = np.cumsum(noised_pdf(yg, mu, sig, C, 0.0)); F /= F[-1]
+    k = rng.choice(3, n, p=[TAILS[0], *TAILS[1]])
+    y0 = np.interp(rng.random(n), F, yg)
+    for j in range(2):
+        y0[k == j + 1] = TAILS[2][j] + TAILS[3][j] * rng.standard_normal((k == j + 1).sum())
+    yt = forward_sample(y0, mu, sig, t, rng)
+    e = np.linspace(0.6, 1.4, 41)
+    pt = noised_pdf(0.5 * (e[1:] + e[:-1]), mu, sig, C, t, tails=TAILS) * np.diff(e) * n
+    cnt = np.histogram(yt, e)[0]
+    assert np.all(np.abs(cnt - pt) < 5 * np.sqrt(pt) + 5)
+
+
+def test_tail_rows_shapes():
+    from jernn.diffusion import noised_cdf
+    c = np.stack([C, C * 1j, C.conj()])
+    T3 = (np.full(3, TAILS[0]), np.tile(TAILS[1], (3, 1)), np.tile(TAILS[2], (3, 1)), np.tile(TAILS[3], (3, 1)))
+    yr = np.array([1.0, 1.1, 0.9])
+    p_rows = noised_pdf(yr, np.ones(3), np.full(3, 0.1), c, 0.2, tails=T3)
+    yg = np.linspace(0.5, 1.5, 7)
+    p_grid = noised_pdf(yg[None, :], np.ones((3, 1)), np.full((3, 1), 0.1), c, 0.2, tails=T3)
+    F_grid = noised_cdf(yg[None, :], np.ones((3, 1)), np.full((3, 1), 0.1), c, 0.2, tails=T3)
+    assert p_rows.shape == (3,) and p_grid.shape == (3, 7) and F_grid.shape == (3, 7)
+    assert np.isclose(p_grid[0, 3], noised_pdf(1.0, 1.0, 0.1, C, 0.2, tails=TAILS))
+    assert np.isclose(p_rows[2], noised_pdf(0.9, 1.0, 0.1, C.conj(), 0.2, tails=TAILS))
+    assert np.isclose(F_grid[0, 3], noised_cdf(1.0, 1.0, 0.1, C, 0.2, tails=TAILS))
+
+
+def _tail_net(torch, n_tail=2, y_range=(0.0, 2.0), seed=0):
+    from jernn.model import BornNet
+    torch.manual_seed(seed)
+    m = BornNet(2, J=4, width=16, depth=2, y_loc=1.0, y_scale=0.1, y_range=y_range, n_tail=n_tail)
+    with torch.no_grad():
+        m.head.weight.normal_(0, 0.3)
+        m.head.bias[12:] += torch.tensor([3.0, 0.5, 0.5, 2.0, -2.0, 0.0])    # visible, wide components
+    return m
+
+
+def test_network_tails_normalised_censoring_and_numpy():
+    """Born + tail Gaussians: normalised inside + ln P(outside) = 1; equal to the numpy mixture
+    (jernn.diffusion) from the Predictor's parameters; widths >= tail_min sigma."""
+    torch = pytest.importorskip("torch")
+    from jernn.diffusion import noised_logpdf
+    from jernn.model import Predictor
+    m = _tail_net(torch, y_range=(0.7, 1.3))
+    X = torch.tensor([[5.0, 0.3], [7.0, 2.0]])
+    yg = torch.linspace(-3.0, 5.0, 80001)
+    for i in range(2):
+        xi = X[i:i + 1].repeat(len(yg), 1)
+        lp = m.log_density(yg, m(xi))
+        inside = (yg >= 0.7) & (yg < 1.3)
+        p = torch.exp(lp).double()
+        assert abs(float(torch.trapezoid(p, yg.double())) - 1.0) < 2e-3
+        lpc, _ = m.log_prob(torch.tensor([0.1, 1.9]), X[i:i + 1].repeat(2, 1))
+        total = torch.trapezoid(p[inside], yg[inside].double()) + torch.exp(lpc.double()).sum()
+        assert abs(float(total) - 1.0) < 2e-3
+    P = Predictor(m, dict(target="response", conds=["genpt:log", "receta:abs"]))
+    Xn = X.numpy()
+    mu, sig, c = P.params(Xn)
+    T = P.tails(Xn)
+    assert T[1].shape == (2, 2) and np.allclose(T[0] + T[1].sum(1), 1) and np.all(T[3] >= 2 * sig[:, None] - 1e-6)
+    yy = np.array([0.95, 1.2])
+    ref = noised_logpdf(yy, mu, sig, c, 0.0, tails=T)
+    assert np.allclose(P.log_prob(yy, Xn), ref, rtol=1e-4, atol=1e-4)
+
+
+def test_network_tails_predictor_roundtrip(tmp_path):
+    """save/load keeps the tail components; quantiles and PIT agree; samples follow the CDF."""
+    torch = pytest.importorskip("torch")
+    from jernn.model import Predictor, save
+    m = _tail_net(torch)
+    save(str(tmp_path / "t.pt"), m, dict(target="response", conds=["genpt:log", "receta:abs"]))
+    P = Predictor.load(str(tmp_path / "t.pt"))
+    assert P.model.n_tail == 2
+    X = np.array([[5.0, 0.3], [7.0, 2.0], [6.0, 4.0]], np.float32)
+    assert np.allclose(P.log_prob(np.array([0.9, 1.0, 1.4]), X),
+                       Predictor(m, P.info).log_prob(np.array([0.9, 1.0, 1.4]), X))
+    q = np.array([0.001, 0.05, 0.5, 0.95, 0.999])
+    Q = P.quantiles(X, q)
+    for i in range(3):
+        assert np.allclose(P.pit(Q[i], np.repeat(X[i:i + 1], len(q), 0)), q, atol=2e-4)
+    yg = np.linspace(-4.0, 6.0, 20001)
+    assert np.allclose(np.trapezoid(P.pdf_grid(X, yg), yg, axis=1), 1.0, atol=1e-4)
+    s = P.sample(np.repeat(X[:1], 50000, 0), rng=1)
+    assert abs(np.mean(s < Q[0, 3]) - 0.95) < 0.005 and abs(np.mean(s < Q[0, 1]) - 0.05) < 0.005
+
+
+def test_network_tails_mono_penalty():
+    """The monotonicity penalty judges the whole mixture; gradients reach the tail outputs."""
+    torch = pytest.importorskip("torch")
+    from jernn.diffusion import noised_logpdf
+    from jernn.model import Predictor, mono_penalty
+    m = _tail_net(torch).double()
+    X = torch.randn(4, 2, dtype=torch.float64)
+    cen, wid = torch.full((4,), 1.0, dtype=torch.float64), torch.full((4,), 0.08, dtype=torch.float64)
+    pen = mono_penalty(m, X, cen, wid, 2.0, 40)
+    pen.backward()
+    assert np.isfinite(float(pen)) and m.head.weight.grad[12:].abs().sum() > 0
+    P = Predictor(m.float(), dict(target="response", conds=["genpt:log", "receta:abs"]))
+    mu, sig, c = P.params(X.numpy())
+    T = P.tails(X.numpy())
+    t = np.linspace(0, 1, 41)
+    ref = 0.0
+    for i in range(4):
+        Ti = tuple(v[i] for v in T)
+        for a_, b_, s in ((1.16, 2.0, 1.0), (0.0, 0.84, -1.0)):
+            lp = noised_logpdf(a_ + (b_ - a_) * t, mu[i], sig[i], c[i], 0.0, tails=Ti)
+            ref += 0.08 / ((b_ - a_) / 40) * np.sum(np.maximum(s * np.diff(lp), 0) ** 2)
+    assert np.isclose(float(pen), ref / 4, rtol=2e-3, atol=1e-6)
+
+
+def test_log_outside_matches_network_censoring():
+    """jernn.diffusion.log_outside (numpy, used by the comparison scripts) = the network's ln P(outside)."""
+    torch = pytest.importorskip("torch")
+    from jernn.diffusion import log_outside
+    from jernn.model import Predictor
+    m = _tail_net(torch, y_range=(0.7, 1.3))
+    P = Predictor(m, dict(target="response", conds=["genpt:log", "receta:abs"]))
+    X = np.array([[5.0, 0.3], [7.0, 2.0], [6.0, 4.0]], np.float32)
+    mu, sig, c = P.params(X)
+    T = P.tails(X)
+    assert np.allclose(log_outside(0.7, mu, sig, c, -1, T), P.log_prob(np.full(3, 0.1), X), rtol=1e-4, atol=1e-4)
+    assert np.allclose(log_outside(1.3, mu, sig, c, +1, T), P.log_prob(np.full(3, 1.9), X), rtol=1e-4, atol=1e-4)
+    assert np.allclose(log_outside(np.full(3, 1.3), mu, sig, c, +1, T), log_outside(1.3, mu, sig, c, +1, T))

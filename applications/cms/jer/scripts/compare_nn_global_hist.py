@@ -40,7 +40,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
-from jernn.diffusion import log_tail, noised_logpdf                    # noqa: E402
+from jernn.diffusion import log_outside, log_tail, noised_logpdf       # noqa: E402
 from jernn.model import Predictor                                     # noqa: E402
 from response_models import BornModel                                 # noqa: E402
 
@@ -85,10 +85,13 @@ for s in a.glob:
                    models=[BornModel.from_dict(f["model"]) for f in fits]))
 
 
-def lnp_row_grid(mu, sig, c):
-    """(rows, nr) ln p on the fine r centres and (rows,) ln P below / above the range."""
-    lp = noised_logpdf(rc[None, :], mu[:, None], sig[:, None], c, 0.0)
-    return lp, log_tail((lo_r - mu) / sig, c, -1), log_tail((hi_r - mu) / sig, c, +1)
+def lnp_row_grid(mu, sig, c, T=None):
+    """(rows, nr) ln p on the fine r centres and (rows,) ln P below / above the range; T: the
+    network's tail components (Predictor.tails), None for a pure Born density."""
+    lp = noised_logpdf(rc[None, :], mu[:, None], sig[:, None], c, 0.0, tails=T)
+    if T is None:
+        return lp, log_tail((lo_r - mu) / sig, c, -1), log_tail((hi_r - mu) / sig, c, +1)
+    return lp, log_outside(lo_r, mu, sig, c, -1, T), log_outside(hi_r, mu, sig, c, +1, T)
 
 
 def logmeanexp(x, axis):
@@ -137,7 +140,7 @@ for e in range(ne_):
     X[:, i_pt] = np.repeat(np.log(ptj), nn)
     X[:, i_eta] = np.tile(en, len(js))
     mu, sig, c = P.params(X.astype(np.float32))
-    lpN, lloN, lhiN = lnp_row_grid(mu, sig, c)
+    lpN, lloN, lhiN = lnp_row_grid(mu, sig, c, P.tails(X.astype(np.float32)))
     lpN, lloN, lhiN = lpN.reshape(len(js), nn, -1), lloN.reshape(len(js), nn), lhiN.reshape(len(js), nn)
     net = {"uniform": (logmeanexp(lpN, 1), logmeanexp(lloN, 1), logmeanexp(lhiN, 1))}
     # fitted |eta| weights, one set per cell of --pt-edges

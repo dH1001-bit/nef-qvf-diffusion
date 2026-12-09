@@ -18,6 +18,19 @@ single parameters are not physics, quantiles and moments are.
 
 The network takes the RAW transformed conditions (e.g. ln pt, |eta|); the standardisation is a
 buffer of the model, so a checkpoint is self-contained.
+
+Tail components (``n_tail`` > 0): the density becomes the mixture
+
+    p(y | x) = w_0 p_Born(y | x) + sum_{j<=n_tail} w_j N(y; m_j, s_j),
+    (w_0, w_1, ...) = softmax(0, l_1, ...),  m_j = mu + sigma d_j,  s_j = sigma (tail_min + softplus(v_j)),
+
+with (l_j, d_j, v_j) three more outputs per component.  A Gaussian times a polynomial can make a
+tail heavier than Gaussian only through zeros of h near the real axis, which put secondary maxima
+in the tails; wide Gaussians carry the tails instead, and h stays smooth (cell fits:
+scripts/fit_tail_mixture_cells.py).  Every Gaussian stays Gaussian under the OU noising of
+jernn.diffusion, so the mixture keeps the closed-form density, CDF and score at every diffusion
+time.  ``forward`` returns (mu, sigma, Re c, Im c, tails) with tails = (ln w (rows, n_tail+1),
+m (rows, n_tail), s (rows, n_tail)), or None without tail components.
 """
 from __future__ import annotations
 
@@ -29,6 +42,10 @@ import torch.nn as nn
 
 LOG2PI = math.log(2 * math.pi)
 TAIL_NODES, TAIL_LEN = 64, 25.0
+# initial tail components: weight exp(-6) ~ 0.25 % each, mean offset (sigma units), width (tail_min +
+# softplus(v)) sigma; the first centred and about 3 sigma wide, further ones on the low side (the cell
+# fits found one wide component near the peak and a narrower one in the left shoulder)
+TAIL_INIT = ((-6.0, 0.0, 0.5413), (-6.0, -3.0, -1.0), (-6.0, 3.0, -1.0))
 
 
 def hermite(z, J):
@@ -67,9 +84,10 @@ def hermite_scaled(z, J):
 
 class BornNet(nn.Module):
     def __init__(self, n_cond, J=8, width=128, depth=4, x_mean=None, x_std=None, y_loc=1.0, y_scale=0.1,
-                 y_range=None):
+                 y_range=None, n_tail=0, tail_min=2.0):
         super().__init__()
         self.n_cond, self.J, self.width, self.depth = int(n_cond), int(J), int(width), int(depth)
+        self.n_tail, self.tail_min = int(n_tail), float(tail_min)
         self.register_buffer("x_mean", torch.as_tensor(np.zeros(n_cond) if x_mean is None else x_mean,
                                                        dtype=torch.float32))
         self.register_buffer("x_std", torch.as_tensor(np.ones(n_cond) if x_std is None else x_std,
@@ -81,19 +99,22 @@ class BornNet(nn.Module):
             layers += [nn.Linear(d, width), nn.SiLU()]
             d = width
         self.body = nn.Sequential(*layers)
-        self.head = nn.Linear(d, 2 + 2 * (J + 1))
+        self.head = nn.Linear(d, 2 + 2 * (J + 1) + 3 * self.n_tail)
         with torch.no_grad():                    # start: a Gaussian at (y_loc, y_scale) for every x
             self.head.weight.normal_(0.0, 1e-3)
             self.head.bias.zero_()
             self.head.bias[2] = 1.0              # Re c_0
-            self.head.bias[2 + J + 2:] = 0.01    # Im c_1..c_J: at real c the gradient in Im c vanishes
+            self.head.bias[2 + J + 2:4 + 2 * J] = 0.01    # Im c_1..c_J: at real c the gradient in Im c vanishes
+            for j in range(self.n_tail):         # tail components (TAIL_INIT; beyond three: like the first)
+                b0 = 4 + 2 * J + 3 * j
+                self.head.bias[b0:b0 + 3] = torch.tensor(TAIL_INIT[j] if j < len(TAIL_INIT) else TAIL_INIT[0])
         x, w = np.polynomial.legendre.leggauss(TAIL_NODES)
         self.register_buffer("gl_x", torch.as_tensor(x, dtype=torch.float32))
         self.register_buffer("gl_lw", torch.as_tensor(np.log(w * TAIL_LEN / 2), dtype=torch.float32))
 
     def config(self):
         return dict(n_cond=self.n_cond, J=self.J, width=self.width, depth=self.depth, y_loc=self.y_loc,
-                    y_scale=self.y_scale, y_range=self.y_range)
+                    y_scale=self.y_scale, y_range=self.y_range, n_tail=self.n_tail, tail_min=self.tail_min)
 
     # --- parameters of the density
     def forward(self, X):
@@ -101,7 +122,14 @@ class BornNet(nn.Module):
         J = self.J
         mu = self.y_loc + self.y_scale * o[:, 0]
         sig = self.y_scale * torch.exp(torch.clamp(o[:, 1], -8.0, 5.0))
-        return mu, sig, o[:, 2:3 + J], o[:, 3 + J:]
+        tails = None
+        if self.n_tail:
+            t = o[:, 4 + 2 * J:].reshape(-1, self.n_tail, 3)
+            lw = torch.log_softmax(torch.cat([torch.zeros_like(t[:, :1, 0]), t[..., 0]], -1), -1)
+            m = mu[:, None] + sig[:, None] * t[..., 1]
+            s = sig[:, None] * (self.tail_min + nn.functional.softplus(t[..., 2]))
+            tails = (lw, m, s)
+        return mu, sig, o[:, 2:3 + J], o[:, 3 + J:4 + 2 * J], tails
 
     # --- log density
     def _log_shape(self, z, cre, cim, lnorm):
@@ -121,19 +149,44 @@ class BornNet(nn.Module):
         z = a[:, None] + (self.gl_x[None, :] + 1) * (TAIL_LEN / 2)
         return torch.logsumexp(self._log_shape(z, cre, cim, lnorm) + self.gl_lw[None, :], -1)
 
+    def log_density(self, y, params, lnorm=None):
+        """ln p(y | x), normalised, not censored: y (rows,) or (rows, m) with the rows of params."""
+        mu, sig, cre, cim, tails = params
+        if lnorm is None:
+            lnorm = torch.log((cre * cre + cim * cim).sum(-1) + 1e-30)
+        if y.dim() == 2:
+            mu_, sig_ = mu[:, None], sig[:, None]
+        else:
+            mu_, sig_ = mu, sig
+        lp = self._log_shape((y - mu_) / sig_, cre, cim, lnorm) - torch.log(sig_)
+        if tails is None:
+            return lp
+        lw, m, s = tails
+        if y.dim() == 2:
+            lw, m, s = lw[:, None, :], m[:, None, :], s[:, None, :]
+        u = (y[..., None] - m) / s
+        lt = lw[..., 1:] - 0.5 * u * u - torch.log(s) - 0.5 * LOG2PI
+        return torch.logsumexp(torch.cat([(lw[..., 0] + lp)[..., None], lt], -1), -1)
+
     def log_prob(self, y, X, params=None):
         """ln p(y | X) per row; censored rows (outside y_range) get ln P(outside)."""
-        mu, sig, cre, cim = self(X) if params is None else params
+        params = self(X) if params is None else params
+        mu, sig, cre, cim, tails = params
         lnorm = torch.log((cre * cre + cim * cim).sum(-1) + 1e-30)      # floor: c = 0 gives no +inf
-        z = (y - mu) / sig
-        lp = self._log_shape(z, cre, cim, lnorm) - torch.log(sig)
+        lp = self.log_density(y, params, lnorm)
         if self.y_range is not None:
             lo, hi = self.y_range
             for side, m in ((-1, y < lo), (+1, y >= hi)):
                 if bool(m.any()):
                     idx = torch.nonzero(m).squeeze(1)
-                    zb = ((lo if side < 0 else hi) - mu[idx]) / sig[idx]
-                    lp = lp.index_put((idx,), self._log_tail(zb, side, cre[idx], cim[idx], lnorm[idx]))
+                    b = lo if side < 0 else hi
+                    zb = (b - mu[idx]) / sig[idx]
+                    lq = self._log_tail(zb, side, cre[idx], cim[idx], lnorm[idx])
+                    if tails is not None:              # + the Gaussians' ln P(outside), closed form
+                        lw, mt, st = (t[idx] for t in tails)
+                        lg = torch.special.log_ndtr(-side * (b - mt) / st)
+                        lq = torch.logsumexp(torch.cat([(lw[:, 0] + lq)[:, None], lw[:, 1:] + lg], -1), -1)
+                    lp = lp.index_put((idx,), lq)
         return lp, lnorm
 
 
@@ -161,8 +214,10 @@ def mono_penalty(model, X, center, width, core=2.0, npts=64, params=None):
     (sign -: must not fall).  Without a y_range the tails reach 8 widths beyond the core.  Zero for
     tails that fall monotonically (plateaus allowed): only secondary maxima cost.  ln ||c||^2 and
     ln sigma are the same at both points of a pair and drop out.  center, width (rows,): the data's
-    median and sigma_68 per row (jernn.data.tail_reference), constants for the gradient."""
-    mu, sig, cre, cim = model(X) if params is None else params
+    median and sigma_68 per row (jernn.data.tail_reference), constants for the gradient.  With tail
+    components the full mixture density is judged."""
+    params = model(X) if params is None else params
+    mu, sig, cre, cim, tails = params
     lo, hi = model.y_range if model.y_range is not None else (None, None)
     t = torch.linspace(0.0, 1.0, npts + 1, device=X.device, dtype=mu.dtype)
     zero = torch.zeros_like(mu)
@@ -177,7 +232,10 @@ def mono_penalty(model, X, center, width, core=2.0, npts=64, params=None):
         span = b - a
         ok = span > 2e-3 * width
         y = a[:, None] + span.clamp(min=1e-6)[:, None] * t[None, :]
-        lp = model._log_shape((y - mu[:, None]) / sig[:, None], cre, cim, zero)
+        if tails is None:                      # ln ||c||^2 and ln sigma drop out of the differences
+            lp = model._log_shape((y - mu[:, None]) / sig[:, None], cre, cim, zero)
+        else:
+            lp = model.log_density(y, params)
         d = sgn * (lp[:, 1:] - lp[:, :-1])
         dy = span.clamp(min=1e-6) / npts
         total = total + torch.where(ok, width / dy * (torch.relu(d) ** 2).sum(-1), zero)
@@ -224,14 +282,31 @@ class Predictor:
         return np.stack(np.broadcast_arrays(*cols), -1).reshape(-1, len(self.conds))
 
     @torch.no_grad()
-    def params(self, X, chunk=1 << 18):
-        out = [[], [], []]
+    def _raw(self, X, chunk=1 << 18):
+        """(mu, sigma, c normalised, tails or None) as numpy; tails = (w_Born, w, m, s), w_Born (rows,),
+        the others (rows, n_tail)."""
+        out = [[], [], [], [], [], [], []]
         for i in range(0, len(X), chunk):
-            mu, sig, cre, cim = self.model(torch.as_tensor(X[i:i + chunk], dtype=torch.float32, device=self.device))
+            mu, sig, cre, cim, tl = self.model(torch.as_tensor(X[i:i + chunk], dtype=torch.float32,
+                                                               device=self.device))
             c = (cre + 1j * cim).cpu().numpy().astype(complex)
             out[0].append(mu.cpu().numpy()); out[1].append(sig.cpu().numpy())
             out[2].append(c / np.linalg.norm(c, axis=1, keepdims=True))
-        return tuple(np.concatenate(o) for o in out)
+            if tl is not None:
+                w = torch.exp(tl[0]).double().cpu().numpy()
+                out[3].append(w[:, 0]); out[4].append(w[:, 1:])
+                out[5].append(tl[1].double().cpu().numpy()); out[6].append(tl[2].double().cpu().numpy())
+        mu, sig, c = (np.concatenate(o) for o in out[:3])
+        tails = tuple(np.concatenate(o) for o in out[3:]) if out[3] else None
+        return mu, sig, c, tails
+
+    def params(self, X, chunk=1 << 18):
+        """(mu, sigma, c) of the Born part (c normalised); the tail components: tails(X)."""
+        return self._raw(X, chunk)[:3]
+
+    def tails(self, X, chunk=1 << 18):
+        """(w_Born (rows,), w, m, s (rows, n_tail)) of the tail components, or None without."""
+        return self._raw(X, chunk)[3]
 
     @torch.no_grad()
     def log_prob(self, y, X, chunk=1 << 18):
@@ -245,25 +320,38 @@ class Predictor:
     def pdf_grid(self, X, ygrid):
         """p(y | x) for every row of X (rows) on a common y grid (columns), not censored."""
         from .diffusion import noised_pdf
-        mu, sig, c = self.params(X)
-        return noised_pdf(ygrid[None, :], mu[:, None], sig[:, None], c, 0.0)
+        mu, sig, c, T = self._raw(X)
+        return noised_pdf(ygrid[None, :], mu[:, None], sig[:, None], c, 0.0, tails=T)
 
-    # CDF in z = (y - mu)/sigma on a common grid: (rows, nz), chunked
+    # CDF in z = (y - mu)/sigma on a common grid: (rows, nz), chunked.  With tail components the
+    # grid reaches further out (wide Gaussians) and the CDF is the closed form.
     ZGRID = np.linspace(-12.0, 12.0, 1601)
+    ZGRID_TAILS = np.concatenate([np.linspace(-60.0, -12.0, 241)[:-1], ZGRID, np.linspace(12.0, 60.0, 241)[1:]])
 
-    def _cdf_z(self, c, chunk=256):
-        from .diffusion import noised_pdf
-        z = self.ZGRID
+    def zgrid(self, tails=None):
+        return self.ZGRID if tails is None else self.ZGRID_TAILS
+
+    def _cdf_z(self, c, mu=None, sig=None, tails=None, chunk=256):
+        """F on zgrid(tails) per row.  Without tails: the Born density integrated on ZGRID and
+        normalised there (as before).  With tails (mu, sig needed): the closed-form mixture CDF."""
+        from .diffusion import noised_cdf, noised_pdf
+        z = self.zgrid(tails)
         F = np.empty((len(c), len(z)))
         for i in range(0, len(c), chunk):
-            p = noised_pdf(z[None, :], 0.0, 1.0, c[i:i + chunk], 0.0)
-            Fi = np.concatenate([np.zeros((len(p), 1)), np.cumsum(0.5 * (p[:, 1:] + p[:, :-1]) * np.diff(z), 1)], 1)
-            F[i:i + chunk] = Fi / Fi[:, -1:]
+            sl = slice(i, i + chunk)
+            if tails is None:
+                p = noised_pdf(z[None, :], 0.0, 1.0, c[sl], 0.0)
+                Fi = np.concatenate([np.zeros((len(p), 1)), np.cumsum(0.5 * (p[:, 1:] + p[:, :-1]) * np.diff(z), 1)], 1)
+                F[sl] = Fi / Fi[:, -1:]
+            else:
+                y = mu[sl, None] + sig[sl, None] * z[None, :]
+                T = tuple(t[sl] for t in tails)
+                F[sl] = noised_cdf(y, mu[sl, None], sig[sl, None], c[sl], 0.0, tails=T)
         return F
 
-    def _invert(self, F, u):
+    def _invert(self, F, u, z=None):
         """per row: z with F(z) = u (linear inside the grid cell)."""
-        z = self.ZGRID
+        z = self.ZGRID if z is None else z
         j = np.clip((F < u[:, None]).sum(1) - 1, 0, len(z) - 2)
         r = np.arange(len(F))
         f0, f1 = F[r, j], F[r, j + 1]
@@ -271,15 +359,14 @@ class Predictor:
 
     def quantiles(self, X, q):
         """(rows, len(q)) quantiles of p(y | x)."""
-        mu, sig, c = self.params(X)
-        F = self._cdf_z(c)
-        return np.stack([mu + sig * self._invert(F, np.full(len(mu), qq)) for qq in np.atleast_1d(q)], 1)
+        mu, sig, c, T = self._raw(X)
+        F, z = self._cdf_z(c, mu, sig, T), self.zgrid(T)
+        return np.stack([mu + sig * self._invert(F, np.full(len(mu), qq), z) for qq in np.atleast_1d(q)], 1)
 
     def pit(self, y, X):
         """F(y | x) per row: uniform on [0, 1] if the network is calibrated."""
-        mu, sig, c = self.params(X)
-        F = self._cdf_z(c)
-        z = self.ZGRID
+        mu, sig, c, T = self._raw(X)
+        F, z = self._cdf_z(c, mu, sig, T), self.zgrid(T)
         zi = np.clip((np.asarray(y) - mu) / sig, z[0], z[-1])
         j = np.clip(np.searchsorted(z, zi) - 1, 0, len(z) - 2)
         r = np.arange(len(zi))
@@ -289,5 +376,5 @@ class Predictor:
     def sample(self, X, rng=None):
         """One draw of y per row of X (inverse CDF on the grid)."""
         rng = np.random.default_rng(rng)
-        mu, sig, c = self.params(X)
-        return mu + sig * self._invert(self._cdf_z(c), rng.random(len(mu)))
+        mu, sig, c, T = self._raw(X)
+        return mu + sig * self._invert(self._cdf_z(c, mu, sig, T), rng.random(len(mu)), self.zgrid(T))
