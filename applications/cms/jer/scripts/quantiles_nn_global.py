@@ -43,13 +43,29 @@ Outputs in --outdir (default <dir of --model>/quantiles):
   likelihood.png        networks: n_eff * (lnL - lnL of the first network) per |eta| slice, row by row
                         on the same rows, with the paired statistical error
   wiggles.png           per model and |eta| slice: secondary maxima of p(r | x) per row (>1 % in ln p),
-                        and the bumps of the cell mixtures that the data contradict / confirm
+                        visible and contradicted bumps of the cell mixtures, and the combined bump
+                        amplitude in the data (0 = the data are monotonic there, 1 = they have the bump)
 
-Wiggle check (as for the global fits): in every cell the model mixture is binned in r (0.01) and
-compared with the cell's data histogram.  For every secondary maximum of the binned mixture (>5 %
-above the dip towards the main peak) the rise dip -> bump (3 bins each) is compared, model and
-data, in units of the data's statistical error: "visible" = model rise > 1 sigma, "confirmed" =
-data rise > 2 sigma, "contradicted" = data - model < -2 sigma.
+Wiggle check (template fit of every bump): in every cell the model mixture is binned in r (0.01).
+Its monotonic version is built outward from the main peak on both sides: wherever the mixture
+rises again above its running minimum (a bump), it is replaced from the dip to the point where it
+has fallen back below the dip by the straight line in ln p between these two points (flat if it
+never falls back).  A bump = such a stretch with the mixture > 5 % above the line, over its full
+width (no fixed window).  With T = mixture - monotonic version on the bump's bins, the data
+histogram d is fitted as  d = c (monotonic + A T)  (weighted least squares; c = the local level is
+free, so a level error of the model's tail over the stretch is not taken for a missing bump),
+with the full error of A (V = 1/error at A = 0, V1 at A = 1); with the level fixed (c = 1): A = sum (d - mono) T / s^2 / V^2, V^2 = sum T^2 / s^2 (s^2 = the model's expected sum w^2 per bin: expectation times the cell's mean
+weight sum w^2 / sum w; exact if the data follow the model, conservative if they are monotonic).  V = how many sigma the bump stands above a monotonic tail ("visible": V > 2),
+"confirmed": A V > 2 (the data have a bump), "contradicted": (1 - A) V1 > 2 (the data are
+significantly flatter than the model), all with the level free (a bump of a single bin, where
+bump and line cannot be separated, or where the data are < 10 % of the model, is only counted).  Per |eta| slice the amplitudes are combined
+(weights V^2): A_comb +- its propagated error, with the chi^2/ndf of their spread; the same with the
+level fixed (A_fix), which a level error of the tail also pulls (towards 0 if the model is too
+high there).
+--wiggle-data all (default): the data histograms use all rows that were read (training and
+validation, ~10x the statistics of the validation rows; the networks were fitted to the training
+part, which with ~5e4 parameters and ~5e8 rows biases the test negligibly), val: only the
+evaluation rows.  The other tests always use the evaluation rows.
 Inputs are only read.
 """
 import argparse, json, os, sys
@@ -86,6 +102,9 @@ ap.add_argument("--max-rows", type=int, default=None, help="random subset of the
 ap.add_argument("--device", default="cpu")
 ap.add_argument("--seed", type=int, default=1)
 ap.add_argument("--wiggle-rows", type=int, default=20, help="rows per cell for counting secondary maxima")
+ap.add_argument("--wiggle-data", choices=("all", "val"), default="all",
+                help="data of the bump test: all rows that were read (default) or the evaluation rows only")
+ap.add_argument("--bump-min", type=float, default=0.05, help="a bump rises > this fraction above the monotonic line")
 ap.add_argument("--outdir", default=None)
 a = ap.parse_args()
 
@@ -137,11 +156,43 @@ else:
 if a.max_rows and len(rows) > a.max_rows:
     rows = np.sort(rng.choice(rows, a.max_rows, replace=False))
 nc = len(P.conds)
+EW = np.linspace(0.0, 2.0, 201)                                        # 0.01 bins for the bump test
+
+
+def cell_hist(yy, lp, ae, ww, chunk=20_000_000):
+    """sum w and sum w^2 per (|eta| slice, pt bin, r bin of EW), and per cell over all r (chunked)."""
+    nk, nj, nb = len(ETA) - 1, len(PT) - 1, len(EW) - 1
+    out = dict(sw=np.zeros(nk * nj * nb), sw2=np.zeros(nk * nj * nb), W=np.zeros(nk * nj), W2=np.zeros(nk * nj))
+    lPT = np.log(PT)
+    for i0 in range(0, len(yy), chunk):
+        sl = slice(i0, i0 + chunk)
+        k = np.searchsorted(ETA, np.asarray(ae[sl], np.float64), side="right") - 1
+        j = np.searchsorted(lPT, np.asarray(lp[sl], np.float64), side="right") - 1
+        wc = np.asarray(ww[sl], np.float64)
+        yc = np.nan_to_num(np.asarray(yy[sl], np.float64), nan=-1.0)
+        ok = (k >= 0) & (k < nk) & (j >= 0) & (j < nj)
+        c = k * nj + j
+        out["W"] += np.bincount(c[ok], wc[ok], nk * nj)
+        out["W2"] += np.bincount(c[ok], wc[ok] ** 2, nk * nj)
+        ok &= (yc >= EW[0]) & (yc < EW[-1])
+        b = np.clip(np.searchsorted(EW, yc, side="right") - 1, 0, nb - 1)
+        idx = c[ok] * nb + b[ok]
+        out["sw"] += np.bincount(idx, wc[ok], nk * nj * nb)
+        out["sw2"] += np.bincount(idx, wc[ok] ** 2, nk * nj * nb)
+    return dict(sw=out["sw"].reshape(nk, nj, nb), sw2=out["sw2"].reshape(nk, nj, nb), W=out["W"].reshape(nk, nj),
+                W2=out["W2"].reshape(nk, nj))
+
+
+if a.wiggle_data == "all":
+    HW = cell_hist(D["y"], D["X"][:, nc], D["X"][:, nc + 1], D["w"])
+    print("bump test: all %d rows read (n_eff %.0f)" % (len(D["y"]), HW["W"].sum() ** 2 / HW["W2"].sum()), flush=True)
 y = D["y"][rows].astype(np.float64)
 Xn = D["X"][rows, :nc]
 lpt, aeta = D["X"][rows, nc].astype(np.float64), D["X"][rows, nc + 1].astype(np.float64)
 w = D["w"][rows]
 del D
+if a.wiggle_data == "val":
+    HW = cell_hist(y, lpt, aeta, w)
 print("%d rows (%s), n_eff %.0f" % (len(y), "validation split" if a.files is None else "all rows", jd.n_eff(w)),
       flush=True)
 ie = np.searchsorted(ETA, aeta, side="right") - 1
@@ -213,7 +264,6 @@ def derived(Q):
 
 
 RW = np.linspace(0.0, 2.0, 8001)                                       # grid for secondary maxima
-EW = np.linspace(0.0, 2.0, 201)                                        # 0.01 bins for the data check
 
 
 def count_maxima(p):
@@ -230,33 +280,77 @@ def count_maxima(p):
     return n
 
 
-def wiggles(M, yc, wc):
-    """secondary maxima per row (first --wiggle-rows model rows of the cell) and the data check of
-    the bumps of the cell's binned mixture: list of (model rise, data rise) in data sigma."""
+def monotonic(pred, min_excess):
+    """monotonic version of a binned density (falling on both sides of its maximum) and its bumps.
+    Outward from the peak, every stretch above the running minimum is replaced by the straight line
+    in ln p from the dip (last point at the running minimum) to the first point back at or below it
+    (flat if there is none).  Returns (monotonic version, [bin indices of every bump with a maximum
+    excess > min_excess])."""
+    lp = np.log(np.maximum(pred, 1e-300))
+    env, runs = lp.copy(), []
+    pk = int(np.argmax(lp))
+    for seq in (np.arange(pk, len(lp)), np.arange(pk, -1, -1)):
+        x = lp[seq]
+        above = x > np.minimum.accumulate(x) + 1e-12
+        i = 1
+        while i < len(x):
+            if not above[i]:
+                i += 1
+                continue
+            s0 = i
+            while i < len(x) and above[i]:
+                i += 1
+            pos = np.arange(s0, i)
+            if i < len(x):                                            # x[i] <= x[s0 - 1]: falling line
+                line = x[s0 - 1] + (pos - (s0 - 1)) / (i - (s0 - 1)) * (x[i] - x[s0 - 1])
+            else:
+                line = np.full(len(pos), x[s0 - 1])
+            if np.max(x[pos] - line) > np.log1p(min_excess):
+                env[seq[pos]] = line
+                runs.append(seq[pos])
+    return np.exp(env) * (pred > 0), runs
+
+
+def wiggles(M, k, j):
+    """secondary maxima per row (first --wiggle-rows model rows of the cell) and the template fit of
+    every bump of the cell's binned mixture to the data histogram HW of the cell (k, j): list of
+    [r of the largest excess, excess there (model / monotonic - 1), V, A (local level free),
+    V, A (level fixed), 1/error of A at A = 1, error of A at the fit] (see the docstring)."""
     mu, sig, A_, s_ = M
     nr = min(a.wiggle_rows, len(mu))
     p = pdf_from_a((RW[None, :] - mu[:nr, None]) / sig[:nr, None], A_[:nr]) / sig[:nr, None]
     nmax = count_maxima(p)
-    W = wc.sum()
+    W, sw, sw2 = HW["W"][k, j], HW["sw"][k, j], HW["sw2"][k, j]
+    wbar = HW["W2"][k, j] / W
     pred = np.diff(mix_cdf(EW, M)) * W
-    sw = np.histogram(yc, EW, weights=wc)[0]
-    sw2 = np.histogram(yc, EW, weights=wc * wc)[0]
-    wbar = (wc * wc).sum() / W
-    pk = int(np.argmax(pred))
+    mono, runs = monotonic(pred, a.bump_min)
     cases = []
-    for i in range(2, len(pred) - 2):
-        if i == pk or not (pred[i] > pred[i - 1] and pred[i] >= pred[i + 1]):
+    for idx in runs:
+        T = pred[idx] - mono[idx]
+        var = np.maximum(pred[idx], 0) * wbar                         # expected under the model: no bias from d
+        ok = var > 0
+        T, m_, d_, iv = T[ok], mono[idx][ok], sw[idx][ok], 1.0 / var[ok]
+        V2 = float(np.sum(T * T * iv))
+        if V2 <= 0:
             continue
-        lo, hi = sorted((i, pk))
-        d = lo + int(np.argmin(pred[lo:hi + 1]))
-        if pred[i] / max(pred[d], 1e-300) < 1.05:
-            continue
-        win = lambda c_: slice(max(c_ - 1, 0), c_ + 2)                # noqa: E731
-        pb, pd = pred[win(i)].sum(), pred[win(d)].sum()
-        db, dd = sw[win(i)].sum(), sw[win(d)].sum()
-        e = np.hypot(np.sqrt(max(sw2[win(i)].sum(), pb * wbar)), np.sqrt(max(sw2[win(d)].sum(), pd * wbar)))
-        cases.append([float((pb - pd) / e), float((db - dd) / e)])
-    return dict(maxima_per_row=nmax / max(nr, 1), bumps=cases)
+        A_fix = float(np.sum((d_ - m_) * T * iv) / V2)                # level fixed: d = mono + A T
+        F = np.array([[np.sum(m_ * m_ * iv), np.sum(m_ * T * iv)], [np.sum(m_ * T * iv), V2]])
+        det = F[0, 0] * F[1, 1] - F[0, 1] ** 2
+        cl = 0.0
+        if det > 1e-9 * F[0, 0] * F[1, 1]:                           # level free: d = c (mono + A T)
+            Ci = np.linalg.inv(F)                                     # covariance of (c, c A)
+            cl, Aa = Ci @ [np.sum(d_ * m_ * iv), np.sum(d_ * T * iv)]
+            cl = float(cl)
+        if cl > 0.1:                                                  # A relative to the level
+            A = float(Aa) / cl
+            sd = lambda a_: float(np.sqrt(max(Ci[1, 1] + a_ * a_ * Ci[0, 0] - 2 * a_ * Ci[0, 1], 1e-300))) / cl  # noqa
+            V, V1, sA = 1 / sd(0.0), 1 / sd(1.0), sd(A)               # 1 / error of A at A = 0, 1, the fit
+        else:                          # bump and line not separable, or the data < 10 % of the model there
+            A = V = V1 = sA = float("nan")
+        ib = idx[int(np.argmax((pred[idx] - mono[idx]) / np.maximum(mono[idx], 1e-300)))]
+        cases.append([float(0.5 * (EW[ib] + EW[ib + 1])), float(pred[ib] / max(mono[ib], 1e-300) - 1),
+                      V, A, float(np.sqrt(V2)), A_fix, V1, sA])
+    return dict(maxima_per_row=nmax / max(nr, 1), bumps=cases, n_eff=float(W ** 2 / HW["W2"][k, j]))
 
 
 PANELS = ["median $Q_{50}$", "$\\sigma_{68}$ / median"] + ["$(Q_{%g} - Q_{50})/\\sigma_{68}$" % (100 * PQ[i]) for i in TAILS]
@@ -325,7 +419,7 @@ for k in range(len(ETA) - 1):
                                       median_bias=float(Qm[4] / med - 1), median_pull=float((Qm[4] - med) / eQ[4]),
                                       width_bias=float(sm / s68 - 1), width_pull=float((sm - s68) / es68),
                                       tail_chi2=float(np.mean(tp[list(TAILS)] ** 2)),
-                                      wiggles=wiggles(M, y[m], ww))
+                                      wiggles=wiggles(M, k, j))
         cells.append(rec)
     print("|%s| %.2f-%.2f done (%d cells)" % (eta_var, ETA[k], ETA[k + 1], sum(c["eta_bin"] == k for c in cells)),
           flush=True)
@@ -381,9 +475,14 @@ for key, v in LIK.items():
     L.append("%-11s %12.4g" % (key, v["n_eff"]) + "".join(
         " %11.1f +- %7.1f" % (v["nets"][l]["dlnl_neff"], v["nets"][l]["err_neff"]) for l in NETLAB))
 L.append("%-11s %12s" % ("lnL/event", "") + "".join(" %22.6f" % LIK["all"]["nets"][l]["lnl_per_event"] for l in NETLAB))
-L += ["", "# wiggles: secondary maxima of p(r|x) per row (cell mean); bumps of the cell mixtures: all | visible (model",
-      "# rise > 1 sigma) | confirmed by the data (data rise > 2 sigma) | contradicted (data - model < -2 sigma)",
-      "%-11s %-9s %9s %7s %8s %10s %13s" % ("|eta|", "model", "max/row", "bumps", "visible", "confirmed", "contradicted")]
+L += ["", "# wiggles (data of the bump test: %s): secondary maxima of p(r|x) per row (cell mean); bumps of the cell"
+      % ("all rows read" if a.wiggle_data == "all" else "evaluation rows"),
+      "# mixtures (> %g %% above the monotonic line): all | visible (V > 2) | confirmed (A V > 2) | contradicted"
+      % (100 * a.bump_min),
+      "# ((1 - A) V1 > 2); A_comb: bump amplitude in the data combined over the slice's bumps (0: monotonic, 1: as the",
+      "# model) +- error, chi2/ndf of the amplitudes around it; all with the local level free; A_fix: level fixed",
+      "%-11s %-9s %9s %7s %8s %10s %13s %16s %9s %16s" % ("|eta|", "model", "max/row", "bumps", "visible", "confirmed",
+                                                        "contradicted", "A_comb", "chi2/ndf", "A_fix_comb")]
 WIG = {}
 for k in list(range(len(ETA) - 1)) + [-1]:
     cc = [c for c in cells if c["eta_bin"] == k or k < 0]
@@ -394,14 +493,38 @@ for k in list(range(len(ETA) - 1)) + [-1]:
         cl = [c for c in cc if lab in c["models"]]
         if not cl:
             continue
-        b = np.array([x for c in cl for x in c["models"][lab]["wiggles"]["bumps"]]).reshape(-1, 2)
-        vis = b[:, 0] > 1
-        r_ = dict(maxima_per_row=float(np.mean([c["models"][lab]["wiggles"]["maxima_per_row"] for c in cl])),
-                  bumps=int(len(b)), visible=int(vis.sum()), confirmed=int(np.sum(b[vis, 1] > 2)),
-                  contradicted=int(np.sum(b[vis, 1] - b[vis, 0] < -2)))
+        b = np.array([x for c in cl for x in c["models"][lab]["wiggles"]["bumps"]]).reshape(-1, 8)
+        V, A, V1 = b[:, 2], b[:, 3], b[:, 6]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            r_ = dict(maxima_per_row=float(np.mean([c["models"][lab]["wiggles"]["maxima_per_row"] for c in cl])),
+                      bumps=int(len(b)), visible=int(np.sum(V > 2)), confirmed=int(np.sum(A * V > 2)),
+                      contradicted=int(np.sum((1 - A) * V1 > 2)))
+            for tag, Vx, Ax, sx in (("", V, A, b[:, 7]), ("_fix", b[:, 4], b[:, 5], 1 / b[:, 4])):
+                f = np.isfinite(Vx) & np.isfinite(Ax) & np.isfinite(sx) & (Vx > 0)
+                wx = Vx[f] ** 2
+                sv = float(np.sum(wx))
+                comb = float(np.sum(Ax[f] * wx) / sv) if sv > 0 else float("nan")
+                r_["A%s_comb" % tag] = comb
+                r_["A%s_err" % tag] = float(np.sqrt(np.sum(wx ** 2 * sx[f] ** 2)) / sv) if sv > 0 else float("nan")
+                r_["A%s_chi2ndf" % tag] = (float(np.sum(((Ax[f] - comb) / sx[f]) ** 2) / max(f.sum() - 1, 1))
+                                           if sv > 0 else float("nan"))
         WIG.setdefault(key, {})[lab] = r_
-        L.append("%-11s %-9s %9.2f %7d %8d %10d %13d" % (key, lab[:9], r_["maxima_per_row"], r_["bumps"], r_["visible"],
-                                                        r_["confirmed"], r_["contradicted"]))
+        L.append("%-11s %-9s %9.2f %7d %8d %10d %13d %8.2f +- %5.2f %9.1f %8.2f +- %5.2f" % (
+            key, lab[:9], r_["maxima_per_row"], r_["bumps"], r_["visible"], r_["confirmed"], r_["contradicted"],
+            r_["A_comb"], r_["A_err"], r_["A_chi2ndf"], r_["A_fix_comb"], r_["A_fix_err"]))
+L += ["", "# the most significant bumps per model, by (1 - A) V1 (contradicted) and by A V (confirmed):",
+      "%-9s %-11s %-11s %6s %8s %7s %7s %13s %7s %7s" % ("model", "|eta|", "pt", "r", "excess", "V", "A",
+                                                         "(1-A)V | AV", "V_fix", "A_fix")]
+for lab in labels:
+    allb = [(c, x) for c in cells if lab in c["models"] for x in c["models"][lab]["wiggles"]["bumps"]]
+    allb = [(c, x) for c, x in allb if np.isfinite(x[2]) and np.isfinite(x[3]) and np.isfinite(x[6])]
+    for score in (lambda x: (1 - x[3]) * x[6], lambda x: x[3] * x[2]):
+        for c, x in sorted(allb, key=lambda cx: -score(cx[1]))[:8]:
+            if score(x) < 2:
+                break
+            L.append("%-9s %4.2f-%-6.2f %4.0f-%-6.0f %6.3f %7.0f%% %7.1f %7.2f %6.1f | %4.1f %7.1f %7.2f" % (
+                lab[:9], c["eta"][0], c["eta"][1], c["pt"][0], c["pt"][1], x[0], 100 * x[1], x[2], x[3],
+                (1 - x[3]) * x[6], x[3] * x[2], x[4], x[5]))
 print("\n".join(L))
 with open(os.path.join(outdir, "quantiles.txt"), "w") as fh:
     fh.write("\n".join(L) + "\n")
@@ -532,17 +655,23 @@ if len(NETLAB) > 1:
     fig.tight_layout(); fig.savefig(os.path.join(outdir, "likelihood.png"), dpi=115); plt.close(fig)
 
 # wiggles per model and |eta| slice
-fig, axes = plt.subplots(1, 3, figsize=(16, 4.2))
+fig, axes = plt.subplots(1, 4, figsize=(20, 4.2))
 xs = np.arange(len(labels))
 for n, key in enumerate(keys + ["all"]):
     if key not in WIG:
         continue
     col = "k" if key == "all" else plt.cm.viridis(n / max(len(keys) - 1, 1))
-    for ax, q in zip(axes, ("maxima_per_row", "visible", "contradicted")):
+    for ax, q in zip(axes[:3], ("maxima_per_row", "visible", "contradicted")):
         ax.plot(xs, [WIG[key].get(l, {}).get(q, np.nan) for l in labels], "o-", ms=3, color=col,
                 lw=2 if key == "all" else 1, label="|eta| " + key)
-for ax, t in zip(axes, ("secondary maxima of p(r|x) per row", "visible bumps (model rise > 1 sigma)",
-                        "bumps contradicted by the data (< -2 sigma)")):
+    dx = 0 if key == "all" else 0.03 * (n - len(keys) / 2)
+    axes[3].errorbar(xs + dx, [WIG[key].get(l, {}).get("A_comb", np.nan) for l in labels],
+                     [WIG[key].get(l, {}).get("A_err", np.nan) for l in labels], fmt="o-", ms=3, capsize=2,
+                     color=col, lw=2 if key == "all" else 1)
+axes[3].axhline(0, color="gray", lw=0.8, ls="--"); axes[3].axhline(1, color="gray", lw=0.8, ls=":")
+for ax, t in zip(axes, ("secondary maxima of p(r|x) per row", "visible bumps (V > 2)",
+                        "bumps contradicted by the data ((1 - A) V > 2)",
+                        "combined bump amplitude in the data (0: monotonic, 1: as the model)")):
     ax.set_xticks(xs); ax.set_xticklabels(labels, fontsize=8); ax.set_title(t, fontsize=10); ax.grid(alpha=0.3)
 axes[0].legend(fontsize=7, ncol=2)
 fig.suptitle("tail wiggles per model (bumps confirmed by the data: %s)"
