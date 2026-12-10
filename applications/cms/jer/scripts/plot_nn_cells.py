@@ -20,7 +20,8 @@ Two sources for the data and the model mixtures:
 
     python3 scripts/plot_nn_cells.py --rows --model lam0=fig/nn_scan/J8/best.pt \
         lam100=fig/nn_scan/J8_lam100_p40/best.pt lam1000=fig/nn_scan/J8_lam1000_p40/best.pt \
-        lam10000=fig/nn_scan/J8_lam10000_p40/best.pt full3=fig/nn_pt_eta_full3/best.pt --outdir fig/nn_lambda_cells
+        lam10000=fig/nn_scan/J8_lam10000_p40/best.pt full3=fig/nn_pt_eta_full3/best.pt --palette ordinal \
+        --outdir fig/nn_lambda_cells
     python3 scripts/plot_nn_cells.py --hist fig/global_polynomial/histograms2d.npz --model ... (same)
 
 Densities are 1/N dN/dr with N all jets of the cell (also outside 0 <= r < 2), so data and networks
@@ -44,7 +45,10 @@ ap.add_argument("--model", nargs="+", required=True, help="label=path/best.pt (s
 ap.add_argument("--files", nargs="+", default=None, help="--rows: other files, all their rows (default: the "
                 "first model's files, validation split)")
 ap.add_argument("--model-rows", type=int, default=4000, help="--rows: rows per cell for the model curves")
-ap.add_argument("--colors", nargs="*", default=None, help="one matplotlib colour per model")
+ap.add_argument("--colors", nargs="*", default=None, help="one matplotlib colour per model (overrides --palette)")
+ap.add_argument("--palette", choices=("categorical", "ordinal"), default="categorical",
+                help="categorical: a distinct hue per model (default); ordinal: a blue ramp for ordered models "
+                     "(e.g. increasing lambda)")
 ap.add_argument("--pt-edges", nargs="+", type=float,
                 default=[97, 140, 200, 280, 400, 550, 750, 1000, 1400, 2000, 3500])
 ap.add_argument("--eta-edges", nargs="+", type=float, default=[0, 0.5, 1, 1.5, 2, 2.5, 3, 5],
@@ -57,9 +61,17 @@ ap.add_argument("--seed", type=int, default=0)
 ap.add_argument("--outdir", default="fig/nn_cells")
 a = ap.parse_args()
 
-# ordinal blue ramp for the first models (e.g. increasing lambda), then orange, green, ...
-DEFAULT = ["#84b9f3", "#338ced", "#1b64be", "#0e3d7e", "#f47230", "#2ca02c", "#9467bd"]
-cols = a.colors or DEFAULT
+# categorical (default): one distinct hue per model, in a fixed order (blue, orange, aqua, yellow,
+# magenta, green, violet, red; a colour-blind-checked set), so different networks stay apart.
+# ordinal: a light-to-dark blue ramp for models with an order (e.g. increasing lambda), then orange, ...
+PALETTES = dict(categorical=["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"],
+                ordinal=["#84b9f3", "#338ced", "#1b64be", "#0e3d7e", "#f47230", "#008a17", "#6a4ce2"])
+if a.colors:
+    cols = a.colors
+else:
+    cols = PALETTES[a.palette]
+    if len(a.model) > len(cols):
+        print("note: %d models but %d colours in the %s palette; colours repeat" % (len(a.model), len(cols), a.palette))
 models = []
 for k, s in enumerate(a.model):
     lab, path = s.split("=", 1)

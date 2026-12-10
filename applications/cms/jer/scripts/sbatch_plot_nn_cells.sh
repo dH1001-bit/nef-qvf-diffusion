@@ -5,7 +5,7 @@
 #     sbatch sbatch_plot_nn_cells.sh --rows --model lam0=fig/nn_scan/J8/best.pt \
 #         lam100=fig/nn_scan/J8_lam100_p40/best.pt lam1000=fig/nn_scan/J8_lam1000_p40/best.pt \
 #         lam10000=fig/nn_scan/J8_lam10000_p40/best.pt full3=fig/nn_pt_eta_full3/best.pt \
-#         --outdir fig/nn_lambda_cells_rows
+#         --palette ordinal --outdir fig/nn_lambda_cells_rows
 #
 # The rows are the validation split of the first --model (10 % runs: ~5 M rows, a few GB).
 # The inputs are only read.  The log is jer-cells-<jobid>.log in the submit directory.
